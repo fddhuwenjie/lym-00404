@@ -82,6 +82,13 @@ class ArrayLiteral(Expr):
 
 
 @dataclass
+class GetAttr(Expr):
+    object: Expr
+    name: object
+    dot: object
+
+
+@dataclass
 class Expression(Stmt):
     expression: Expr
 
@@ -134,6 +141,19 @@ class Function(Stmt):
 class Return(Stmt):
     keyword: object
     value: Optional[Expr]
+
+
+@dataclass
+class Import(Stmt):
+    module_name: object
+    symbols: Optional[List[object]]
+
+
+@dataclass
+class Export(Stmt):
+    name: object
+    initializer: Optional[Expr]
+    declaration: Optional[Stmt] = None
 
 
 class NodeVisitor:

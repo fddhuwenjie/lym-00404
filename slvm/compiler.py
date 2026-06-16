@@ -253,6 +253,62 @@ class Compiler(ast.NodeVisitor):
             self._emit_nil()
         self.current.emit_byte(Opcode.RET)
 
+    def visit_Import(self, node):
+        module_name = node.module_name.lexeme
+        name_idx = self.current.identifier_constant(module_name)
+        self.current.emit_bytes(Opcode.IMPORT_MODULE, name_idx)
+        if node.symbols is None:
+            global_idx = self.current.identifier_constant(module_name)
+            self.globals[module_name] = True
+            self.current.emit_bytes(Opcode.POP_GLOBAL, global_idx)
+        else:
+            for sym in node.symbols:
+                sym_name = sym.lexeme
+                sym_idx = self.current.identifier_constant(sym_name)
+                self.current.emit_bytes(Opcode.IMPORT_SYMBOL, sym_idx)
+                global_idx = self.current.identifier_constant(sym_name)
+                self.globals[sym_name] = True
+                self.current.emit_bytes(Opcode.POP_GLOBAL, global_idx)
+            self.current.emit_byte(Opcode.POP)
+
+    def visit_Export(self, node):
+        name = node.name.lexeme
+        if node.declaration is not None:
+            self.visit(node.declaration)
+            local_idx = self.current.resolve_local(name)
+            if local_idx != -1:
+                self.current.emit_bytes(Opcode.PUSH_LOCAL, local_idx)
+            elif self.current.resolve_upvalue(name) != -1:
+                upval_idx = self.current.resolve_upvalue(name)
+                self.current.emit_bytes(Opcode.PUSH_UPVALUE, upval_idx)
+            elif name in self.globals:
+                name_idx = self.current.identifier_constant(name)
+                self.current.emit_bytes(Opcode.PUSH_GLOBAL, name_idx)
+            else:
+                raise CompilerError(f"Undefined variable '{name}' for export")
+        elif node.initializer:
+            self.visit(node.initializer)
+        else:
+            local_idx = self.current.resolve_local(name)
+            if local_idx != -1:
+                self.current.emit_bytes(Opcode.PUSH_LOCAL, local_idx)
+            elif self.current.resolve_upvalue(name) != -1:
+                upval_idx = self.current.resolve_upvalue(name)
+                self.current.emit_bytes(Opcode.PUSH_UPVALUE, upval_idx)
+            elif name in self.globals:
+                name_idx = self.current.identifier_constant(name)
+                self.current.emit_bytes(Opcode.PUSH_GLOBAL, name_idx)
+            else:
+                raise CompilerError(f"Undefined variable '{name}' for export")
+        self.current.emit_byte(Opcode.DUP)
+        name_idx = self.current.identifier_constant(name)
+        self.current.emit_bytes(Opcode.EXPORT, name_idx)
+        if self.current.scope_depth == 0:
+            self.globals[name] = True
+            self.current.emit_bytes(Opcode.POP_GLOBAL, name_idx)
+        else:
+            self.current.declare_variable(name)
+
     # ========== Expression visitors ==========
 
     def visit_Literal(self, node):
@@ -361,6 +417,12 @@ class Compiler(ast.NodeVisitor):
         self.visit(node.index)
         self.visit(node.value)
         self.current.emit_byte(Opcode.ARRAY_SET)
+
+    def visit_GetAttr(self, node):
+        self.visit(node.object)
+        attr_name = node.name.lexeme
+        name_idx = self.current.identifier_constant(attr_name)
+        self.current.emit_bytes(Opcode.GET_ATTR, name_idx)
 
     # ========== Helpers ==========
 

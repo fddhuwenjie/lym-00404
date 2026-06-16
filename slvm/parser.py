@@ -28,6 +28,10 @@ class Parser:
                 return self.fun_declaration()
             if self.match(TokenType.VAR):
                 return self.var_declaration()
+            if self.match(TokenType.IMPORT):
+                return self.import_declaration()
+            if self.match(TokenType.EXPORT):
+                return self.export_declaration()
             return self.statement()
         except ParseError:
             self.synchronize()
@@ -48,6 +52,52 @@ class Parser:
         self.consume(TokenType.LEFT_BRACE, "Expect '{' before function body.")
         body = self.block()
         return ast.Function(name, parameters, body)
+
+    def import_declaration(self):
+        module_name = self.consume(TokenType.IDENTIFIER, "Expect module name after 'import'.")
+        symbols = None
+        if self.match(TokenType.LEFT_PAREN):
+            symbols = []
+            if not self.check(TokenType.RIGHT_PAREN):
+                while True:
+                    symbols.append(self.consume(TokenType.IDENTIFIER, "Expect symbol name."))
+                    if not self.match(TokenType.COMMA):
+                        break
+            self.consume(TokenType.RIGHT_PAREN, "Expect ')' after import symbols.")
+        self.consume(TokenType.SEMICOLON, "Expect ';' after import.")
+        return ast.Import(module_name, symbols)
+
+    def export_declaration(self):
+        if self.match(TokenType.FUN):
+            name = self.consume(TokenType.IDENTIFIER, "Expect function name after 'export fun'.")
+            self.consume(TokenType.LEFT_PAREN, "Expect '(' after function name.")
+            parameters = []
+            if not self.check(TokenType.RIGHT_PAREN):
+                while True:
+                    if len(parameters) >= 255:
+                        self.error(self.peek(), "Can't have more than 255 parameters.")
+                    parameters.append(self.consume(TokenType.IDENTIFIER, "Expect parameter name."))
+                    if not self.match(TokenType.COMMA):
+                        break
+            self.consume(TokenType.RIGHT_PAREN, "Expect ')' after parameters.")
+            self.consume(TokenType.LEFT_BRACE, "Expect '{' before function body.")
+            body = self.block()
+            func_decl = ast.Function(name, parameters, body)
+            return ast.Export(name, None, func_decl)
+        if self.match(TokenType.VAR):
+            name = self.consume(TokenType.IDENTIFIER, "Expect variable name after 'export var'.")
+            initializer = None
+            if self.match(TokenType.EQUAL):
+                initializer = self.expression()
+            self.consume(TokenType.SEMICOLON, "Expect ';' after variable declaration.")
+            var_decl = ast.Var(name, initializer)
+            return ast.Export(name, initializer, var_decl)
+        name = self.consume(TokenType.IDENTIFIER, "Expect name after 'export'.")
+        initializer = None
+        if self.match(TokenType.EQUAL):
+            initializer = self.expression()
+        self.consume(TokenType.SEMICOLON, "Expect ';' after export.")
+        return ast.Export(name, initializer)
 
     def var_declaration(self):
         name = self.consume(TokenType.IDENTIFIER, "Expect variable name.")
@@ -219,6 +269,9 @@ class Parser:
                 index = self.expression()
                 bracket = self.consume(TokenType.RIGHT_BRACKET, "Expect ']' after array index.")
                 expr = ast.ArrayGet(expr, index, bracket)
+            elif self.match(TokenType.DOT):
+                name = self.consume(TokenType.IDENTIFIER, "Expect property name after '.'.")
+                expr = ast.GetAttr(expr, name, self.previous())
             else:
                 break
         return expr
@@ -302,7 +355,8 @@ class Parser:
                 return
             if self.peek().type in (
                 TokenType.FUN, TokenType.VAR, TokenType.FOR, TokenType.IF,
-                TokenType.WHILE, TokenType.PRINT, TokenType.RETURN
+                TokenType.WHILE, TokenType.PRINT, TokenType.RETURN,
+                TokenType.IMPORT, TokenType.EXPORT
             ):
                 return
             self.advance()

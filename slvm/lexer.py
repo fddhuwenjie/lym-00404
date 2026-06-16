@@ -47,6 +47,8 @@ class TokenType(Enum):
     RETURN = auto()
     TRUE = auto()
     VAR = auto()
+    IMPORT = auto()
+    EXPORT = auto()
     WHILE = auto()
 
     EOF = auto()
@@ -65,6 +67,8 @@ KEYWORDS = {
     "return": TokenType.RETURN,
     "true": TokenType.TRUE,
     "var": TokenType.VAR,
+    "import": TokenType.IMPORT,
+    "export": TokenType.EXPORT,
     "while": TokenType.WHILE,
 }
 

@@ -1,5 +1,6 @@
 """Stack-based virtual machine with GC and closures."""
-import gc
+import os
+import math as _math_module
 from .bytecode import Opcode, FunctionProto, BytecodeReader
 
 
@@ -86,15 +87,16 @@ class ObjArray(GCObject):
 
 
 class ObjClosure(GCObject):
-    __slots__ = ('func', 'upvalues', 'jit_func', '_call_count', '_jit_tried')
+    __slots__ = ('func', 'upvalues', 'jit_func', '_call_count', '_jit_tried', 'module')
 
-    def __init__(self, func):
+    def __init__(self, func, module=None):
         super().__init__()
         self.func = func
         self.upvalues = []
         self.jit_func = None
         self._call_count = 0
         self._jit_tried = False
+        self.module = module
 
     def _finalize(self):
         for upval in self.upvalues:
@@ -107,6 +109,8 @@ class ObjClosure(GCObject):
         for upval in self.upvalues:
             if upval:
                 objs.append(upval)
+        if self.module is not None:
+            objs.append(self.module)
         return objs
 
 
@@ -130,14 +134,57 @@ class ObjUpvalue(GCObject):
         return []
 
 
+class ObjBuiltinFunc(GCObject):
+    __slots__ = ('name', 'arity', 'func')
+
+    def __init__(self, name, arity, func):
+        super().__init__()
+        self.name = name
+        self.arity = arity
+        self.func = func
+
+
+class ObjModule(GCObject):
+    __slots__ = ('name', 'exports', 'globals')
+
+    def __init__(self, name):
+        super().__init__()
+        self.name = name
+        self.exports = {}
+        self.globals = None
+
+    def _finalize(self):
+        for val in self.exports.values():
+            if isinstance(val, GCObject):
+                val.dec_ref()
+        self.exports = {}
+        if self.globals is not None:
+            for val in self.globals.values():
+                if isinstance(val, GCObject):
+                    val.dec_ref()
+            self.globals = None
+
+    def get_referenced_objects(self):
+        objs = []
+        for val in self.exports.values():
+            if isinstance(val, GCObject):
+                objs.append(val)
+        if self.globals is not None:
+            for val in self.globals.values():
+                if isinstance(val, GCObject):
+                    objs.append(val)
+        return objs
+
+
 class CallFrame:
-    __slots__ = ('closure', 'func', 'ip', 'fp')
+    __slots__ = ('closure', 'func', 'ip', 'fp', 'module')
 
     def __init__(self, closure, fp=0):
         self.closure = closure
         self.func = closure.func
         self.ip = 0
         self.fp = fp
+        self.module = closure.module
 
 
 def is_truthy(value):
@@ -162,6 +209,12 @@ class VM:
         self.gc_threshold = 100
         self.bytes_allocated = 0
         self.next_gc = self.gc_threshold
+        self.modules = {}
+        self._import_stack = []
+        self._current_module_exports = None
+        self._current_module = None
+        self._module_search_paths = ['.']
+        self._register_stdlib()
 
     # ========== Stack operations ==========
 
@@ -267,6 +320,8 @@ class VM:
         while upval is not None:
             self._mark_object(upval)
             upval = upval.next
+        for mod in self.modules.values():
+            self._mark_object(mod)
 
     def _mark_object(self, obj):
         if obj is None or obj._marked:
@@ -370,6 +425,17 @@ class VM:
                 arg_count = bytecode[ip]
                 ip += 1
                 callee = stack[-1 - arg_count]
+                if isinstance(callee, ObjBuiltinFunc):
+                    if arg_count != callee.arity:
+                        raise RuntimeError(f"Expected {callee.arity} arguments but got {arg_count}.")
+                    args = []
+                    for i in range(arg_count):
+                        args.append(stack[-arg_count + i])
+                    result = callee.func(*args)
+                    for _ in range(arg_count + 1):
+                        pop_val()
+                    push_val(result)
+                    continue
                 if not isinstance(callee, ObjClosure):
                     raise RuntimeError("Can only call functions.")
                 if callee.jit_func is not None or self._jit_compile(callee):
@@ -462,9 +528,10 @@ class VM:
                 name_idx = bytecode[ip]
                 ip += 1
                 name = constants[name_idx]
-                if name not in globals_:
+                effective_globals = frame.module.globals if (frame.module is not None and frame.module.globals is not None) else globals_
+                if name not in effective_globals:
                     raise RuntimeError(f"Undefined variable '{name}'")
-                value = globals_[name]
+                value = effective_globals[name]
                 push_val(value)
 
             elif instruction == Opcode.POP_GLOBAL:
@@ -472,11 +539,12 @@ class VM:
                 ip += 1
                 name = constants[name_idx]
                 value = pop_val()
-                if name in globals_:
-                    old = globals_[name]
+                effective_globals = frame.module.globals if (frame.module is not None and frame.module.globals is not None) else globals_
+                if name in effective_globals:
+                    old = effective_globals[name]
                     if isinstance(old, GCObject):
                         old.dec_ref()
-                globals_[name] = value
+                effective_globals[name] = value
                 if isinstance(value, GCObject):
                     value.inc_ref()
 
@@ -601,7 +669,7 @@ class VM:
                 func_idx = bytecode[ip]
                 ip += 1
                 func_proto = constants[func_idx]
-                new_closure = ObjClosure(func_proto)
+                new_closure = ObjClosure(func_proto, self._current_module)
                 self._track_object(new_closure)
                 for i in range(func_proto.upvalue_count):
                     is_local = bytecode[ip]
@@ -668,6 +736,51 @@ class VM:
             elif instruction == Opcode.PRINT:
                 value = pop_val()
                 print(self._value_to_str(value))
+
+            elif instruction == Opcode.IMPORT_MODULE:
+                name_idx = bytecode[ip]
+                ip += 1
+                module_name = constants[name_idx]
+                mod = self._load_module(module_name)
+                push_val(mod)
+
+            elif instruction == Opcode.IMPORT_SYMBOL:
+                sym_idx = bytecode[ip]
+                ip += 1
+                sym_name = constants[sym_idx]
+                mod = stack[-1]
+                if not isinstance(mod, ObjModule):
+                    raise RuntimeError("IMPORT_SYMBOL requires a module on the stack.")
+                if sym_name not in mod.exports:
+                    raise RuntimeError(f"Module '{mod.name}' does not export '{sym_name}'.")
+                if mod.globals is not None and sym_name in mod.globals:
+                    push_val(mod.globals[sym_name])
+                else:
+                    push_val(mod.exports[sym_name])
+
+            elif instruction == Opcode.EXPORT:
+                name_idx = bytecode[ip]
+                ip += 1
+                name = constants[name_idx]
+                value = pop_val()
+                if self._current_module_exports is not None:
+                    self._current_module_exports[name] = True
+                push_val(value)
+
+            elif instruction == Opcode.GET_ATTR:
+                name_idx = bytecode[ip]
+                ip += 1
+                attr_name = constants[name_idx]
+                obj = pop_val()
+                if isinstance(obj, ObjModule):
+                    if attr_name not in obj.exports:
+                        raise RuntimeError(f"Module '{obj.name}' does not export '{attr_name}'.")
+                    if obj.globals is not None and attr_name in obj.globals:
+                        push_val(obj.globals[attr_name])
+                    else:
+                        push_val(obj.exports[attr_name])
+                else:
+                    raise RuntimeError("Can only access attributes on modules.")
 
             elif instruction == Opcode.NOP:
                 pass
@@ -750,6 +863,10 @@ class VM:
             return f"[{', '.join(self._value_to_str(e) for e in value.elements)}]"
         if isinstance(value, ObjClosure):
             return f"<fn {value.func.name}>"
+        if isinstance(value, ObjBuiltinFunc):
+            return f"<builtin {value.name}>"
+        if isinstance(value, ObjModule):
+            return f"<module {value.name}>"
         return str(value)
 
     # ========== JIT Compiler ==========
@@ -832,6 +949,177 @@ class VM:
             return True
         except Exception:
             return False
+
+    # ========== Module system ==========
+
+    def _register_stdlib(self):
+        self._register_math_module()
+        self._register_string_module()
+
+    def _make_builtin(self, name, arity, func):
+        builtin = ObjBuiltinFunc(name, arity, func)
+        self._track_object(builtin)
+        return builtin
+
+    def _register_math_module(self):
+        mod = ObjModule("math")
+        self._track_object(mod)
+
+        def _sl_sqrt(x):
+            return _math_module.sqrt(float(x))
+
+        def _sl_pow(base, exp):
+            return _math_module.pow(float(base), float(exp))
+
+        def _sl_abs(x):
+            return abs(x)
+
+        def _sl_floor(x):
+            return int(_math_module.floor(float(x)))
+
+        def _sl_ceil(x):
+            return int(_math_module.ceil(float(x)))
+
+        mod.exports["sqrt"] = self._make_builtin("sqrt", 1, _sl_sqrt)
+        mod.exports["pow"] = self._make_builtin("pow", 2, _sl_pow)
+        mod.exports["abs"] = self._make_builtin("abs", 1, _sl_abs)
+        mod.exports["floor"] = self._make_builtin("floor", 1, _sl_floor)
+        mod.exports["ceil"] = self._make_builtin("ceil", 1, _sl_ceil)
+
+        self.modules["math"] = mod
+
+    def _register_string_module(self):
+        mod = ObjModule("string")
+        self._track_object(mod)
+
+        def _sl_len(s):
+            if isinstance(s, ObjString):
+                return len(s.value)
+            raise RuntimeError("string.len expects a string argument.")
+
+        def _sl_substr(s, start, length):
+            if isinstance(s, ObjString):
+                st = int(start)
+                ln = int(length)
+                result = ObjString(s.value[st:st + ln])
+                self._track_object(result)
+                return result
+            raise RuntimeError("string.substr expects a string argument.")
+
+        def _sl_upper(s):
+            if isinstance(s, ObjString):
+                result = ObjString(s.value.upper())
+                self._track_object(result)
+                return result
+            raise RuntimeError("string.upper expects a string argument.")
+
+        def _sl_lower(s):
+            if isinstance(s, ObjString):
+                result = ObjString(s.value.lower())
+                self._track_object(result)
+                return result
+            raise RuntimeError("string.lower expects a string argument.")
+
+        def _sl_split(s, sep):
+            if isinstance(s, ObjString) and isinstance(sep, ObjString):
+                parts = s.value.split(sep.value)
+                elements = []
+                for p in parts:
+                    obj = ObjString(p)
+                    self._track_object(obj)
+                    elements.append(obj)
+                arr = ObjArray(elements)
+                self._track_object(arr)
+                return arr
+            raise RuntimeError("string.split expects string arguments.")
+
+        def _sl_join(arr, sep):
+            if isinstance(arr, ObjArray) and isinstance(sep, ObjString):
+                parts = []
+                for e in arr.elements:
+                    if isinstance(e, ObjString):
+                        parts.append(e.value)
+                    else:
+                        parts.append(self._value_to_str(e))
+                result = ObjString(sep.value.join(parts))
+                self._track_object(result)
+                return result
+            raise RuntimeError("string.join expects an array and a string separator.")
+
+        mod.exports["len"] = self._make_builtin("len", 1, _sl_len)
+        mod.exports["substr"] = self._make_builtin("substr", 3, _sl_substr)
+        mod.exports["upper"] = self._make_builtin("upper", 1, _sl_upper)
+        mod.exports["lower"] = self._make_builtin("lower", 1, _sl_lower)
+        mod.exports["split"] = self._make_builtin("split", 2, _sl_split)
+        mod.exports["join"] = self._make_builtin("join", 2, _sl_join)
+
+        self.modules["string"] = mod
+
+    def _load_module(self, module_name):
+        if module_name in self.modules:
+            return self.modules[module_name]
+
+        if module_name in self._import_stack:
+            raise RuntimeError(f"Circular import detected: '{module_name}'")
+
+        sl_path = self._resolve_module_file(module_name, ".sl")
+        slb_path = self._resolve_module_file(module_name, ".slb")
+
+        if sl_path is None and slb_path is None:
+            raise RuntimeError(f"Module '{module_name}' not found.")
+
+        self._import_stack.append(module_name)
+
+        mod = ObjModule(module_name)
+        self._track_object(mod)
+        self.modules[module_name] = mod
+
+        prev_exports = self._current_module_exports
+        prev_module = self._current_module
+        self._current_module_exports = mod.exports
+        self._current_module = mod
+
+        saved_stack = self.stack[:]
+        saved_frames = self.frames[:]
+        saved_open_upvalues = self.open_upvalues
+        saved_globals = self.globals
+        self.stack = []
+        self.frames = []
+        self.open_upvalues = None
+        self.globals = {}
+
+        try:
+            if slb_path is not None and (sl_path is None or
+                    os.path.getmtime(slb_path) >= os.path.getmtime(sl_path)):
+                with open(slb_path, "rb") as f:
+                    data = f.read()
+                reader = BytecodeReader(data)
+                main_func = reader.read_program()
+                self.run(main_func)
+            elif sl_path is not None:
+                with open(sl_path, "r") as f:
+                    source = f.read()
+                from .compiler import compile_source
+                main_func = compile_source(source)
+                self.run(main_func)
+            mod.globals = self.globals
+        finally:
+            self.stack = saved_stack
+            self.frames = saved_frames
+            self.open_upvalues = saved_open_upvalues
+            self.globals = saved_globals
+            self._current_module_exports = prev_exports
+            self._current_module = prev_module
+            self._import_stack.pop()
+
+        return mod
+
+    def _resolve_module_file(self, module_name, extension):
+        for search_path in self._module_search_paths:
+            candidate = os.path.join(search_path, module_name + extension)
+            if os.path.isfile(candidate):
+                return os.path.abspath(candidate)
+        return None
 
 
 def run_bytecode(data: bytes):

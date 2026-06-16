@@ -1,9 +1,17 @@
 """Main entry point for the SLVM compiler and VM."""
+import os
 import sys
 import argparse
 from .compiler import compile_source
 from .vm import VM
 from .bytecode import BytecodeWriter, BytecodeReader
+
+
+def _make_vm(source_dir=None):
+    vm = VM()
+    if source_dir:
+        vm._module_search_paths = [source_dir] + vm._module_search_paths
+    return vm
 
 
 def compile_file(source_path, output_path):
@@ -22,7 +30,8 @@ def run_bytecode_file(bytecode_path):
         data = f.read()
     reader = BytecodeReader(data)
     main_func = reader.read_program()
-    vm = VM()
+    source_dir = os.path.dirname(os.path.abspath(bytecode_path))
+    vm = _make_vm(source_dir)
     return vm.run(main_func)
 
 
@@ -30,7 +39,8 @@ def run_source(source_path):
     with open(source_path, "r") as f:
         source = f.read()
     main_func = compile_source(source)
-    vm = VM()
+    source_dir = os.path.dirname(os.path.abspath(source_path))
+    vm = _make_vm(source_dir)
     return vm.run(main_func)
 
 

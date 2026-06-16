@@ -38,6 +38,10 @@ class Opcode(IntEnum):
     NEW_ARRAY = 0x50
     ARRAY_GET = 0x51
     ARRAY_SET = 0x52
+    IMPORT_MODULE = 0x70
+    IMPORT_SYMBOL = 0x71
+    EXPORT = 0x72
+    GET_ATTR = 0x73
     PRINT = 0x60
 
 
